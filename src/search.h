@@ -37,6 +37,7 @@
 #include "numa.h"
 #include "position.h"
 #include "score.h"
+#include "smp_noise.h"
 #include "syzygy/tbprobe.h"
 #include "timeman.h"
 #include "types.h"
@@ -392,6 +393,7 @@ class Worker {
     PVMoves lastIterationIdxPV;
 
     usize                     threadIdx, numaThreadIdx, numaTotal;
+    const SmpNoise            smpNoise;
     NumaReplicatedAccessToken numaAccessToken;
 
     // The main thread has a SearchManager, the others have a nullptr

@@ -309,6 +309,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     threadIdx(threadId),
     numaThreadIdx(numaThreadId),
     numaTotal(numaTotalThreads),
+    smpNoise(threadId),
     numaAccessToken(token),
     manager(std::move(sm)),
     options(sharedState.options),
@@ -1959,9 +1960,13 @@ TimePoint Search::Worker::elapsed() const {
 
 
 // Evaluate the current position of the game tree, from the point of view of
-// the side to move.
+// the side to move. Includes this thread's own noise, see smp_noise.h.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    const Value v = Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+
+    // The noise must not push the evaluation into the tablebase range
+    return std::clamp(v + smpNoise.eval(pos.key()), VALUE_TB_LOSS_IN_MAX_PLY + 1,
+                      VALUE_TB_WIN_IN_MAX_PLY - 1);
 }
 
 namespace {
