@@ -37,6 +37,7 @@
 #include "numa.h"
 #include "position.h"
 #include "score.h"
+#include "smp_noise.h"
 #include "syzygy/tbprobe.h"
 #include "timeman.h"
 #include "types.h"
@@ -345,6 +346,9 @@ class Worker {
     TTMoveHistory    ttMoveHistory;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
+
+    // Noise carried by this thread's evaluations in the TT and correction history
+    const SmpNoise smpNoise;
 
    private:
     bool iterative_deepening();
