@@ -75,6 +75,16 @@ struct StatsEntry {
 
         assert(std::abs(T(*this)) <= D);
     }
+
+    // Variants for entries stored with an added per-thread noise, see smp_noise.h.
+    // The clamp is only relevant to entries last written by another thread.
+    int denoised(int noise) const { return std::clamp(int(T(*this)) - noise, -D, D); }
+
+    void update(int bonus, int noise) {
+        int clampedBonus = std::clamp(bonus, -D, D);
+        int val          = denoised(noise);
+        *this            = T(val + clampedBonus - val * std::abs(clampedBonus) / D + noise);
+    }
 };
 
 enum StatsType {
@@ -212,6 +222,8 @@ struct SharedHistories {
     const auto& pawn_entry(const Position& pos) const {
         return pawnHistory[pos.pawn_key() >> 1 & pawnHistSizeMinus1];
     }
+
+    usize correction_index(Key key) const { return key & sizeMinus1; }
 
     auto& pawn_correction_entry(const Position& pos) {
         return correctionHistory[pos.pawn_key() & sizeMinus1];

@@ -109,10 +109,17 @@ const std::array<int, MAX_MOVES> reductions = [] {
 int correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
-    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))];
-    const int   micv   = shared.minor_piece_correction_entry(pos).minor;
-    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
-    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
+    const auto  noise  = [&](Key key) {
+        return w.smpNoise.correction(shared.correction_index(key));
+    };
+    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))].denoised(
+      noise(pos.pawn_key()));
+    const int   micv   = shared.minor_piece_correction_entry(pos).minor.denoised(
+      noise(pos.minor_piece_key()));
+    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite.denoised(
+      noise(pos.non_pawn_key(WHITE)));
+    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack.denoised(
+      noise(pos.non_pawn_key(BLACK)));
     const int   cntcv =
       m.is_ok()
           ? 8335 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
@@ -121,6 +128,17 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
           : 76511;
 
     return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+}
+
+// Add this thread's noise to a static evaluation about to be stored in the TT
+Value eval_to_tt(const Value v, const int noise) { return is_valid(v) ? v + noise : v; }
+
+// Inverse of eval_to_tt(). An entry from another thread keeps a small residual
+// noise, which must not push the evaluation into the tablebase range.
+Value eval_from_tt(const Value v, const int noise) {
+    return is_valid(v)
+           ? std::clamp(v - noise, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
+           : v;
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -143,10 +161,18 @@ void update_correction_history(const Position& pos,
     constexpr int nonPawnWeight = 179;
     auto&         shared        = workerThread.sharedHistory;
 
-    shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))] << bonus;
-    shared.minor_piece_correction_entry(pos).minor << bonus * 144 / 128;
-    shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
-    shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
+    const auto noise = [&](Key key) {
+        return workerThread.smpNoise.correction(shared.correction_index(key));
+    };
+
+    shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))].update(bonus,
+                                                                           noise(pos.pawn_key()));
+    shared.minor_piece_correction_entry(pos).minor.update(bonus * 144 / 128,
+                                                          noise(pos.minor_piece_key()));
+    shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite.update(
+      bonus * nonPawnWeight / 128, noise(pos.non_pawn_key(WHITE)));
+    shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack.update(
+      bonus * nonPawnWeight / 128, noise(pos.non_pawn_key(BLACK)));
 
     if (m.is_ok())
     {
@@ -306,6 +332,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     // Unpack the SharedState struct into member variables
     sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
     continuationHistory(sharedHistory.continuationHistory()),
+    smpNoise(threadId),
     threadIdx(threadId),
     numaThreadIdx(numaThreadId),
     numaTotal(numaTotalThreads),
@@ -927,6 +954,7 @@ Value Search::Worker::search(
     // Step 4. Transposition table lookup
     const Key posKey               = pos.key();
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
+    const int evalNoise            = smpNoise.eval(posKey);
 
     assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
 
@@ -947,7 +975,8 @@ Value Search::Worker::search(
     else
     {
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        unadjustedStaticEval = is_valid(ttData.eval) ? eval_from_tt(ttData.eval, evalNoise)
+                                                     : evaluate(pos);
         ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
         // ttValue can be used as a better position evaluation
         eval = supports_eval_adjustment(ttData, ss->staticEval) ? ttData.value : ss->staticEval;
@@ -955,7 +984,7 @@ Value Search::Worker::search(
         // Static evaluation is saved as it was before adjustment by correction history
         if (!ttHit)
             ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
-                           unadjustedStaticEval, tt.generation());
+                           eval_to_tt(unadjustedStaticEval, evalNoise), tt.generation());
     }
 
     // Set up the improving flag, which is true if current static evaluation is
@@ -1066,8 +1095,8 @@ Value Search::Worker::search(
             if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? tbValue >= beta : tbValue <= alpha))
             {
                 ttWriter.write(posKey, value_to_tt(tbValue, ss->ply), ss->ttPv, bound,
-                               std::min(MAX_PLY - 1, depth + 6), Move::none(), unadjustedStaticEval,
-                               tt.generation());
+                               std::min(MAX_PLY - 1, depth + 6), Move::none(),
+                               eval_to_tt(unadjustedStaticEval, evalNoise), tt.generation());
 
                 return tbValue;
             }
@@ -1214,7 +1243,8 @@ Value Search::Worker::search(
             {
                 // Save ProbCut data into transposition table
                 ttWriter.write(posKey, value_to_tt(value, ss->ply), ss->ttPv, BOUND_LOWER,
-                               probCutDepth + 1, move, unadjustedStaticEval, tt.generation());
+                               probCutDepth + 1, move,
+                               eval_to_tt(unadjustedStaticEval, evalNoise), tt.generation());
 
                 if (!is_decisive(value))
                     return value - (probCutBeta - beta);
@@ -1708,7 +1738,7 @@ moves_loop:  // When in check, search starts here
                        : PvNode && bestMove ? BOUND_EXACT
                                             : BOUND_UPPER,
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
-                       unadjustedStaticEval, tt.generation());
+                       eval_to_tt(unadjustedStaticEval, evalNoise), tt.generation());
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
@@ -1778,6 +1808,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // Step 3. Transposition table lookup
     const Key posKey               = pos.key();
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
+    const int evalNoise            = smpNoise.eval(posKey);
 
     assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
 
@@ -1798,7 +1829,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         const auto correctionValue = correction_value(*this, pos, ss);
 
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        unadjustedStaticEval = is_valid(ttData.eval) ? eval_from_tt(ttData.eval, evalNoise)
+                                                     : evaluate(pos);
         ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // ttValue can be used as a better position evaluation
@@ -1814,7 +1846,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
             if (!ss->ttHit)
                 ttWriter.write(posKey, VALUE_NONE, false, BOUND_NONE, DEPTH_UNSEARCHED,
-                               Move::none(), unadjustedStaticEval, tt.generation());
+                               Move::none(), eval_to_tt(unadjustedStaticEval, evalNoise),
+                               tt.generation());
             return bestValue;
         }
 
@@ -1937,7 +1970,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // is saved as it was before adjustment by correction history.
     ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv,
                    bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
-                   unadjustedStaticEval, tt.generation());
+                   eval_to_tt(unadjustedStaticEval, evalNoise), tt.generation());
 
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);
